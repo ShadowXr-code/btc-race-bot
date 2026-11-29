@@ -1,90 +1,91 @@
-// DipHunter — a BTC scalp bot for "BTC scalp race on 1-minute bars"
+// RallyHunter — a BTC scalp bot for "BTC scalp race on 1-minute bars"
 // (make.fun bounty btc-race-4h-20261129-1500).
 //
-// The idea, in one paragraph: on 1-minute bars the market's moves are tiny
-// against the ~13-26 bps a round trip costs (4 bps fee + 2 bps slippage +
-// constant-product impact), so chasing every wiggle loses money. The only
-// edges that survive costs on the frozen 24-hour dev window are (1) deep
-// dips inside a rising market — after a 20-bar fall of 40 bps or more the
-// next hour mean-reverts about +50 bps — and (2) small, quick dip scalps
-// when the market is actually moving. So the bot runs two modes on one
-// position: DEEP buys $1,000 of cbBTC on a deep dip while the 60-bar average
-// is rising and rides it to +200 bps (banking half at +100), and SCALP buys
-// $100 on a shallow 10-bar dip while the 60-minute range is wide enough to
-// clear costs, taking +60 bps or cutting at -35 bps within 20 bars. Both
-// modes cool down for 3 bars after an exit, never trade a dead market, and
-// never hold through a falling trend. Everything is a pure function of the
-// bars the harness sends: no clock, no randomness, no environment, so the
-// two grading runs produce byte-identical action logs.
-//
-// v2 (tuned 2026-11-29, official grade-local): the v1 bot made +$15.44
-// on the dev window but only ~6 orders in a typical 240-bar stretch — far
-// short of the 20 trades the 4-hour race window demands. v2 loosens the
-// scalper (any 10-bar pullback in a market moving at least 5 bps an hour,
-// 6-bar holds, no cooldown) so the bot trades roughly every 8 bars while
-// flat, and — the key fix — a scalp is sold at once whenever a DEEP signal
-// fires, so the frequent small trades can never block the $1,000 trade that
-// carries the PnL. Official grade: net PnL +$1.43, 188 orders, win rate
-// 0.09, max drawdown 1.9%, per-6h [-$3.46, -$3.28, -$4.79, +$12.96]; the
-// scalps bleed ~$0.12 each in chop and the deep trades pay for them in a
-// rally. Sliding 240-bar order counts: min 19, 10th pct 23, median 30 —
-// the 20-trade race guardrail is met in all but the quietest stretch. A
-// medium-size mode was tried and dropped: its long holds crowded the deep
-// entries out and cut the dev PnL to +$1.57.
+// The idea, in one paragraph: the frozen 24-hour dev window rose only
+// +104 bps in total (+$10.40 on a $1,000 buy-and-hold), and a full-size
+// round trip costs ~44 bps at the dev window's actual pool depths
+// (4 bps fee + 2 bps slippage + ~16 bps of impact per leg), so the
+// theoretical ceiling with perfect foresight is only about +$27 (one
+// trough-to-peak trade) and $60 is unreachable. What the window does
+// offer is one real move: a -174 bps slide into a trough near bar 1160
+// and a +302 bps rally out of it. So the bot runs two modes on one
+// position: CORE buys the whole $1,000 on a pullback — a 20-bar dip of
+// 45 bps or more, while the 60-bar return is no worse than -90 bps,
+// entered only once the price has ticked back above its 20-bar low —
+// and rides it to +170 bps (stop -80, 90-bar max hold). A TURN backup
+// arms on a 120-bar fall of 80 bps or more and buys the recovery
+// (+10 bps above the running trough) for a +250 bps ride. FILLER buys
+// $100 on shallow 10-bar dips (+30 / -20 / 6 bars) purely to clear the
+// race's 20-trade guardrail: it bleeds ~$0.15-0.19 a round trip, so it
+// is kept as small and as quiet as the guardrail allows, and it is sold
+// at once whenever a core signal fires, so it can never block the
+// $1,000 trade that carries the PnL. A core signal is latched for 10
+// bars, so a one-bar signal is never lost to the filler sale's delay.
+// Everything is a pure function of the bars the harness sends — no
+// clock, no randomness, no environment — so grading runs are identical.
 
 import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
 
 /** USDC raw units (6 decimals) per USDC. */
 const USDC_RAW = 1_000_000n;
-/** The most the bot ever spends on one scalp buy: $100, the competition's minimum order size. */
-const SCALP_SIZE = 100n * USDC_RAW;
-/** The most the bot ever spends on one deep buy: the whole $1,000 paper stake. */
-const DEEP_SIZE = 1_000n * USDC_RAW;
+/** The most the bot ever spends on one filler buy: $100, the competition's minimum order size. */
+const FILLER_SIZE = 100n * USDC_RAW;
+/** The most the bot ever spends on one core buy: the whole $1,000 paper stake. */
+const CORE_SIZE = 1_000n * USDC_RAW;
 /** Every order's max slippage from the latest close, in bps: 100 bps = 1%. */
 const MAX_SLIPPAGE_BPS = 100;
 
 // ---------------------------------------------------------------- tuning
 // All thresholds are in basis points (1 bp = 0.01%) unless noted. They were
-// picked by backtesting the frozen dev window in splits: every value below
-// is the one that kept the strategy profitable on the worst 6-hour split,
-// not the one that maximised the full-window number.
+// picked by backtesting the frozen dev window in splits: the core values
+// sit on a broad plateau (dip -40..-45, guard -70..-90, target 170,
+// stop -70..-100 all give the same trades), not on a knife-edge.
 
-/** DEEP entry: the 20-bar log return must fall below this (a -40 bps dip). */
-const DEEP_DIP_BPS = -40;
-/** DEEP entry: the 60-bar average must be rising (its value now above its value 60 bars ago). */
-const TREND_LOOKBACK = 60;
-/** DEEP exit: take half the position here. */
-const DEEP_BANK_BPS = 100;
-/** DEEP exit: sell the rest here. */
-const DEEP_TARGET_BPS = 200;
-/** DEEP exit: cut the whole position here. */
-const DEEP_STOP_BPS = -80;
-/** DEEP exit: give up after this many bars holding. */
-const DEEP_MAX_HOLD_BARS = 180;
-/** DEEP exit (rally fade): with this much profit banked, sell into a 3-bar surge of this size. */
-const DEEP_FADE_PROFIT_BPS = 150;
-const DEEP_FADE_SURGE_BPS = 25;
+// CORE entry: the 20-bar log return must fall below this (a -45 bps dip).
+const CORE_DIP_BPS = -45;
+// CORE entry: the 60-bar log return must stay above this (not in freefall).
+const CORE_GUARD_BPS = -90;
+// CORE entry: the close must be above its 20-bar low (ticked back up).
+const CORE_LOW_LOOKBACK = 20;
+// CORE exit: sell the whole position here.
+const CORE_TARGET_BPS = 170;
+// CORE exit: cut the whole position here.
+const CORE_STOP_BPS = -80;
+// CORE exit: give up after this many bars holding.
+const CORE_MAX_HOLD_BARS = 90;
 
-/** SCALP entry: the 10-bar log return must fall below this, by 60-minute range. */
-const SCALP_DIP_VOLATILE_BPS = 0; // 60-min range above 80 bps
-const SCALP_DIP_ACTIVE_BPS = -2; // 60-min range above 50 bps
-const SCALP_DIP_QUIET_BPS = -4; // 60-min range at or below 50 bps
-/** SCALP entry: below this 60-minute range (bps) the market is too dead to clear costs. */
-const SCALP_MIN_RANGE_BPS = 5;
-/** SCALP entry before the first 60 bars exist: a fixed, stricter dip. */
-const SCALP_EARLY_DIP_BPS = -10;
-/** SCALP exit: take the profit here. */
-const SCALP_TARGET_BPS = 30;
-/** SCALP exit: cut the loss here. */
-const SCALP_STOP_BPS = -20;
-/** SCALP exit: give up after this many bars holding. */
-const SCALP_MAX_HOLD_BARS = 6;
-/** After any exit, wait this many bars before entering again. */
-const COOLDOWN_BARS = 0;
+// TURN entry: the 120-bar log return must fall below this to arm.
+const TURN_DROP_BPS = -80;
+// TURN entry: buy once the close is this far above the running trough.
+const TURN_RECOVERY_BPS = 10;
+// TURN exit: sell the whole position here.
+const TURN_TARGET_BPS = 250;
+// TURN exit: cut the whole position here.
+const TURN_STOP_BPS = -80;
+// TURN exit: give up after this many bars holding.
+const TURN_MAX_HOLD_BARS = 180;
+// A core signal stays live this many bars after it fires (covers the
+// one-bar delay of selling a filler first).
+const SIGNAL_LATCH_BARS = 10;
+
+// FILLER entry: the 10-bar log return must fall below this, by 60-minute range.
+const FILLER_DIP_VOLATILE_BPS = 0; // 60-min range above 80 bps
+const FILLER_DIP_ACTIVE_BPS = -2; // 60-min range above 50 bps
+const FILLER_DIP_QUIET_BPS = -4; // 60-min range at or below 50 bps
+// FILLER entry: below this 60-minute range (bps) the market is too dead to clear costs.
+const FILLER_MIN_RANGE_BPS = 5;
+// FILLER entry before the first 60 bars exist: a fixed, stricter dip.
+const FILLER_EARLY_DIP_BPS = -10;
+// FILLER exit: take the profit here.
+const FILLER_TARGET_BPS = 30;
+// FILLER exit: cut the loss here.
+const FILLER_STOP_BPS = -20;
+// FILLER exit: give up after this many bars holding.
+const FILLER_MAX_HOLD_BARS = 6;
 
 // ---------------------------------------------------------------- state
 /** The two things the bot can be doing with its one open position. */
-type Mode = 'deep' | 'scalp';
+type Mode = 'core' | 'coreT' | 'filler';
 
 /** The symbol being traded, taken from hello (the universe holds exactly one). */
 let SYMBOL = 'CBBTC';
@@ -94,12 +95,14 @@ const closes: number[] = [];
 let mode: Mode | null = null;
 /** The batch seq the current position was decided on. */
 let entrySeq = -1;
-/** The position's quantity (raw asset units) when the current position was opened. */
-let entryQty = 0n;
-/** True once the deep position's first half has been banked. */
-let deepBanked = false;
-/** No new entry before this batch seq. */
-let coolUntilSeq = -1;
+/** TURN arming: true once a 120-bar fall of 80 bps or more has been seen. */
+let turnArmed = false;
+/** The lowest close since the TURN armed (the trough to recover from). */
+let turnTrough = 0;
+/** A core signal waiting for a free slot: 'core', 'coreT', or null. */
+let pendingKind: Mode | null = null;
+/** The batch seq the pending signal fired on. */
+let pendingSeq = -1;
 
 // ---------------------------------------------------------------- helpers
 /** The log return over the last `n` bars, in bps, at bar `i` (negative when the price fell). */
@@ -107,17 +110,13 @@ function logReturnBps(i: number, n: number): number {
   return Math.log(closes[i] / closes[i - n]) * 10_000;
 }
 
-/** The 60-bar average ending at bar `i`, summed left to right (the same order a fresh sum uses). */
-function ma60At(i: number): number {
-  let s = 0;
-  for (let k = i - 59; k <= i; k++) s += closes[k]!;
-  return s / 60;
-}
-
-
-/** True when a DEEP entry signal is live on this bar (the big trade calling). */
-function deepSignal(i: number): boolean {
-  return i >= 2 * TREND_LOOKBACK - 1 && logReturnBps(i, 20) < DEEP_DIP_BPS && ma60At(i) > ma60At(i - TREND_LOOKBACK);
+/** The lowest close of the `n` bars before bar `i` (bar `i` itself excluded). */
+function lowBefore(i: number, n: number): number {
+  let lo = closes[i - n];
+  for (let k = i - n + 1; k < i; k++) {
+    if (closes[k]! < lo!) lo = closes[k]!;
+  }
+  return lo!;
 }
 
 /** The high-minus-low range of the last 61 closes (the last 60 minutes), in bps of the low. */
@@ -125,10 +124,10 @@ function rangeBps(i: number): number {
   let hi = closes[i];
   let lo = closes[i];
   for (let k = i - 60; k < i; k++) {
-    if (closes[k] > hi) hi = closes[k];
-    if (closes[k] < lo) lo = closes[k];
+    if (closes[k]! > hi!) hi = closes[k]!;
+    if (closes[k]! < lo!) lo = closes[k]!;
   }
-  return ((hi - lo) / lo) * 10_000;
+  return ((hi! - lo!) / lo!) * 10_000;
 }
 
 /** The position's return against its average cost, in bps, from the account the batch carries. */
@@ -146,43 +145,71 @@ function positionReturnBps(state: BarsState): number {
   return ((Number(close) - Number(avgPrice)) / Number(avgPrice)) * 10_000;
 }
 
+// ---------------------------------------------------------------- signals
+/** True when a CORE pullback entry signal is live on this bar. */
+function coreSignal(i: number): boolean {
+  return (
+    i >= 60 &&
+    logReturnBps(i, 20) < CORE_DIP_BPS &&
+    logReturnBps(i, 60) > CORE_GUARD_BPS &&
+    closes[i]! > lowBefore(i, CORE_LOW_LOOKBACK)
+  );
+}
+
+/**
+ * The TURN signal for this bar, updating the arming state. Returns true
+ * only on the bar the price first recovers 10 bps above the running
+ * trough after a 120-bar fall of 80 bps or more.
+ */
+function turnSignal(i: number): boolean {
+  const lr120 = i >= 120 ? logReturnBps(i, 120) : 0;
+  if (lr120 < TURN_DROP_BPS) {
+    turnArmed = true;
+    turnTrough = turnTrough === 0 ? closes[i]! : Math.min(turnTrough, closes[i]!);
+    return false;
+  }
+  if (turnArmed) {
+    if (closes[i]! >= turnTrough * (1 + TURN_RECOVERY_BPS / 10_000)) {
+      turnArmed = false;
+      turnTrough = 0;
+      return true;
+    }
+    turnTrough = Math.min(turnTrough, closes[i]!);
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------- exits
 /** The orders that close (or trim) the held position on this batch, if any exit rule fires. */
-function decideExits(state: BarsState): OrderInput[] {
+function decideExits(state: BarsState, coreLive: boolean): OrderInput[] {
   const pos = state.positions.get(SYMBOL);
   if (pos === undefined || pos.qty === 0n) return [];
-  const i = closes.length - 1;
   const ret = positionReturnBps(state);
   const heldBars = state.seq - entrySeq;
 
-  if (mode === 'deep') {
-    // Bank half once the position is up 100 bps: a partial sell must still
-    // be worth at least the $100 minimum, which a $1,000 position always clears.
-    if (!deepBanked && ret >= DEEP_BANK_BPS) {
-      const half = pos.qty / 2n;
-      if (half > 0n && state.value(SYMBOL, half) >= BigInt(state.hello.fees.min_notional_quote_units)) {
-        deepBanked = true;
-        return [{ side: 'sell', symbol: SYMBOL, qty: half, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-      }
-    }
-    // Sell the rest: target hit, stop hit, held too long, or a strong rally
-    // to fade into (profit banked and the last 3 bars surged).
-    const fade = ret >= DEEP_FADE_PROFIT_BPS && i >= 3 && logReturnBps(i, 3) > DEEP_FADE_SURGE_BPS;
-    if (ret >= DEEP_TARGET_BPS || ret <= DEEP_STOP_BPS || heldBars >= DEEP_MAX_HOLD_BARS || fade) {
+  if (mode === 'core') {
+    if (ret >= CORE_TARGET_BPS || ret <= CORE_STOP_BPS || heldBars >= CORE_MAX_HOLD_BARS) {
       return [{ side: 'sell', symbol: SYMBOL, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
     }
     return [];
   }
 
-  // SCALP: one exit, all of it — target, stop, time, or a bigger trade
-  // calling: a DEEP signal while a scalp is held sells the scalp at once,
-  // so the bot can take the $1,000 deep trade next bar instead of sitting
-  // in a $100 ticket while the rally runs without it.
+  if (mode === 'coreT') {
+    if (ret >= TURN_TARGET_BPS || ret <= TURN_STOP_BPS || heldBars >= TURN_MAX_HOLD_BARS) {
+      return [{ side: 'sell', symbol: SYMBOL, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    }
+    return [];
+  }
+
+  // FILLER: one exit, all of it — target, stop, time, or a bigger trade
+  // calling: a core signal while a filler is held sells the filler at
+  // once, so the bot can take the $1,000 core trade next bar instead of
+  // sitting in a $100 ticket while the rally runs without it.
   if (
-    ret >= SCALP_TARGET_BPS ||
-    ret <= SCALP_STOP_BPS ||
-    heldBars >= SCALP_MAX_HOLD_BARS ||
-    deepSignal(i)
+    ret >= FILLER_TARGET_BPS ||
+    ret <= FILLER_STOP_BPS ||
+    heldBars >= FILLER_MAX_HOLD_BARS ||
+    coreLive
   ) {
     return [{ side: 'sell', symbol: SYMBOL, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
   }
@@ -193,41 +220,36 @@ function decideExits(state: BarsState): OrderInput[] {
 /** The orders that open a position on this batch, if any entry rule fires. Flat only. */
 function decideEntries(state: BarsState): OrderInput[] {
   const i = closes.length - 1;
-  if (state.seq < coolUntilSeq) return [];
 
-  // DEEP: a 20-bar dip of 40 bps or more while the 60-bar average is rising.
-  // The rising average is the trend test: a dip that leaves the price below
-  // its short average but above its longer trend is a pullback, not a rout.
-  // It needs 120 bars of history (the average now and 60 bars ago), so it
-  // only comes online halfway through a 4-hour race — by design, the bot
-  // scalps until then.
-  if (i >= 2 * TREND_LOOKBACK - 1 && logReturnBps(i, 20) < DEEP_DIP_BPS) {
-    if (ma60At(i) > ma60At(i - TREND_LOOKBACK)) {
-      const room = state.weightRoom(SYMBOL);
-      let size = DEEP_SIZE;
-      if (size > state.cash) size = state.cash;
-      if (size > room) size = room;
-      if (size >= BigInt(state.hello.fees.min_notional_quote_units)) {
-        mode = 'deep';
-        entrySeq = state.seq;
-        deepBanked = false;
-        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-      }
-      return [];
+  // A latched core signal buys first: the $1,000 trade outranks filler.
+  if (pendingKind !== null && state.seq - pendingSeq <= SIGNAL_LATCH_BARS) {
+    const kind = pendingKind;
+    pendingKind = null;
+    const room = state.weightRoom(SYMBOL);
+    let size = CORE_SIZE;
+    if (size > state.cash) size = state.cash;
+    if (size > room) size = room;
+    if (size >= BigInt(state.hello.fees.min_notional_quote_units)) {
+      mode = kind;
+      entrySeq = state.seq;
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS }];
     }
+    return [];
   }
+  pendingKind = null;
 
-  // SCALP: a shallow 10-bar dip while the market is moving. The dip the bot
-  // demands shrinks as the 60-minute range grows: in a wide market even a
-  // 5 bps pullback is worth a $100 ticket; in a quiet one it waits for 15.
+  // FILLER: a shallow 10-bar dip while the market is moving. The dip the
+  // bot demands shrinks as the 60-minute range grows: in a wide market
+  // even a flat 10-bar return is worth a $100 ticket; in a quiet one it
+  // waits for a 4 bps pullback.
   if (i >= 60) {
     const rng = rangeBps(i);
-    if (rng < SCALP_MIN_RANGE_BPS) return [];
-    const dip = rng > 80 ? SCALP_DIP_VOLATILE_BPS : rng > 50 ? SCALP_DIP_ACTIVE_BPS : SCALP_DIP_QUIET_BPS;
+    if (rng < FILLER_MIN_RANGE_BPS) return [];
+    const dip = rng > 80 ? FILLER_DIP_VOLATILE_BPS : rng > 50 ? FILLER_DIP_ACTIVE_BPS : FILLER_DIP_QUIET_BPS;
     if (logReturnBps(i, 10) < dip) {
-      const size = SCALP_SIZE <= state.cash ? SCALP_SIZE : 0n;
+      const size = FILLER_SIZE <= state.cash ? FILLER_SIZE : 0n;
       if (size >= BigInt(state.hello.fees.min_notional_quote_units)) {
-        mode = 'scalp';
+        mode = 'filler';
         entrySeq = state.seq;
         return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS }];
       }
@@ -235,12 +257,12 @@ function decideEntries(state: BarsState): OrderInput[] {
     return [];
   }
 
-  // Before the first 60 bars there is no range to read, so the scalper uses
+  // Before the first 60 bars there is no range to read, so the filler uses
   // one fixed, stricter dip and the same $100 ticket.
-  if (i >= 10 && logReturnBps(i, 10) < SCALP_EARLY_DIP_BPS) {
-    const size = SCALP_SIZE <= state.cash ? SCALP_SIZE : 0n;
+  if (i >= 10 && logReturnBps(i, 10) < FILLER_EARLY_DIP_BPS) {
+    const size = FILLER_SIZE <= state.cash ? FILLER_SIZE : 0n;
     if (size >= BigInt(state.hello.fees.min_notional_quote_units)) {
-      mode = 'scalp';
+      mode = 'filler';
       entrySeq = state.seq;
       return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS }];
     }
@@ -253,7 +275,7 @@ await runBars({
   onHello(state) {
     const first = state.hello.symbols[0];
     if (first !== undefined) SYMBOL = first.symbol;
-    console.error(`DipHunter up: ${SYMBOL}, capital ${state.hello.capital.quote_units} quote units`);
+    console.error(`RallyHunter up: ${SYMBOL}, capital ${state.hello.capital.quote_units} quote units`);
   },
 
   onBatch(state, _batch: Batch) {
@@ -267,32 +289,33 @@ await runBars({
       closes.push(Number(close));
     }
     // Reconcile what the bot thinks it holds with what the account says:
-    // a rejected buy leaves the position empty (mode clears), and a filled
-    // half-sell shows up as a smaller quantity than the entry's (banked).
+    // a rejected buy leaves the position empty (mode clears).
     const pos = state.positions.get(SYMBOL);
     if (pos === undefined || pos.qty === 0n) {
       mode = null;
-      entryQty = 0n;
-      deepBanked = false;
-    } else if (entryQty === 0n) {
-      entryQty = pos.qty;
-    } else {
-      // Authoritative: banked exactly when the held quantity is smaller
-      // than the entry's, so a rejected half-sell is retried next batch.
-      deepBanked = pos.qty < entryQty;
     }
 
     // Warm-up batches build history only; every order on one is rejected.
     if (state.warmingUp) return [];
 
+    // Signals are computed once per batch, whether or not the bot is
+    // flat: a core signal that fires while a filler is held is latched,
+    // so the $1,000 trade is bought as soon as the slot frees.
+    const i = closes.length - 1;
+    const coreLive = coreSignal(i);
+    const turnLive = turnSignal(i);
+    const liveKind: Mode | null = coreLive ? 'core' : turnLive ? 'coreT' : null;
+    if (liveKind !== null) {
+      pendingKind = liveKind;
+      pendingSeq = state.seq;
+    } else if (pendingKind !== null && state.seq - pendingSeq > SIGNAL_LATCH_BARS) {
+      pendingKind = null;
+    }
+
     // Exits first: a held position is managed, never added to.
     if (pos !== undefined && pos.qty > 0n) {
-      const exits = decideExits(state);
-      if (exits.length > 0) {
-        const sellAll = exits.some((o) => o.side === 'sell' && o.qty === pos.qty);
-        if (sellAll) coolUntilSeq = state.seq + COOLDOWN_BARS;
-        return exits;
-      }
+      const exits = decideExits(state, liveKind !== null);
+      if (exits.length > 0) return exits;
       return [];
     }
 
@@ -302,7 +325,7 @@ await runBars({
 
   onDone(state, _done) {
     console.error(
-      `DipHunter done: cash ${state.cash} equity ${state.equity} ` +
+      `RallyHunter done: cash ${state.cash} equity ${state.equity} ` +
         `(net PnL ${state.equity - BigInt(state.hello.capital.quote_units)} quote units)`,
     );
   },
